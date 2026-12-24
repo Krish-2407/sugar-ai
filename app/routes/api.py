@@ -406,6 +406,14 @@ async def change_model(
         raise HTTPException(status_code=500, detail=f"Error changing model: {str(e)}")
 
 
+# /health is unauthenticated, but a provider health check runs a real
+# 1-token generation, so cache the result briefly: repeated hits (or a
+# monitoring loop) must not each burn provider quota. Keyed by provider
+# and model so a model switch is checked fresh.
+HEALTH_CACHE_TTL_SECONDS = 60
+_health_cache: Dict[tuple, tuple] = {}
+
+
 @router.get("/health")
 async def health_check():
     """Check if the AI backend is alive and responsive."""
@@ -416,21 +424,31 @@ async def health_check():
         async with agent.use_provider() as provider:
             model_name = provider.get_model_name()
             provider_name = type(provider).__name__
+
+            cache_key = (provider_name, model_name)
+            cached = _health_cache.get(cache_key)
+            if cached is not None:
+                checked_at, payload = cached
+                if time.monotonic() - checked_at < HEALTH_CACHE_TTL_SECONDS:
+                    return payload
+
             is_healthy = await provider.health_check()
 
         if is_healthy:
-            return {
+            payload = {
                 "status": "healthy",
                 "provider": provider_name,
                 "model": model_name,
             }
         else:
-            return {
+            payload = {
                 "status": "unhealthy",
                 "provider": provider_name,
                 "model": model_name,
                 "detail": "Health check failed",
             }
+        _health_cache[cache_key] = (time.monotonic(), payload)
+        return payload
     except Exception as e:
         logger.error(f"Health check error: {str(e)}")
         return {
